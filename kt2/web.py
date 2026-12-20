@@ -47,7 +47,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 MAX_UPLOAD_BYTES = 60 * 1024 * 1024  # 60 MB is plenty for candle CSVs
 
-TIMEFRAME_CHOICES = ["", "M15", "H1", "H4", "D1"]
+TIMEFRAME_CHOICES = ["", "M1", "M5", "M15", "H1", "H4", "D1"]
 
 # Plain-English names for the confluence ("setup score") factors.
 FACTOR_LABELS = {
@@ -72,9 +72,17 @@ EXIT_LABELS = {
 # ---------------------------------------------------------------------------
 
 def list_csv_files() -> list[str]:
-    """CSV files in the project folder, sorted by name."""
+    """CSV files in the project folder, sorted by name.
+
+    The refresh backups (``*.backup.csv``) are safety copies, not data
+    to analyse, so they are left out of the list.
+    """
     try:
-        return sorted(p.name for p in PROJECT_ROOT.glob("*.csv") if p.is_file())
+        return sorted(
+            p.name
+            for p in PROJECT_ROOT.glob("*.csv")
+            if p.is_file() and not p.name.lower().endswith(".backup.csv")
+        )
     except OSError:
         return []
 
@@ -134,17 +142,26 @@ def _flag(params: dict, key: str, default: bool = True) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Live data refresh — appends the latest hourly bars to xauusd_h1.csv.
+# Live data refresh — keeps one data file per timeframe up to date:
+# xauusd_m1.csv, xauusd_m5.csv, xauusd_m15.csv, xauusd_h1.csv,
+# xauusd_h4.csv and xauusd_d1.csv. One press of the Refresh button
+# updates all of them.
 #
 # The bars come from Binance's public klines feed for PAXGUSDT. PAXG is
 # a gold-backed token whose price tracks spot gold closely (within
 # ~0.5%); this feed is for analysis only — it is NOT a broker price.
 #
-# The CSV's timestamps are naive EST (UTC-5), while Binance stamps its
+# The CSVs' timestamps are naive EST (UTC-5), while Binance stamps its
 # bars in UTC, so each fetched bar is shifted back 5 hours to match
-# the file's convention exactly. Only bars strictly after the file's
-# last timestamp are appended, and a bar that is still forming is left
-# for the next refresh, when it will be complete.
+# the files' convention exactly. Only bars strictly after a file's
+# last timestamp are appended — existing rows are never rewritten —
+# and a bar that is still forming is left for the next refresh, when
+# it will be complete. Before a file is changed, its previous contents
+# are kept in a ".backup.csv" copy next to it.
+#
+# A timeframe file that does not exist yet is created from fetched
+# history: roughly the last 3 days for M1, 14 days for M5, 30 days for
+# M15, 120 days for H1/H4 and 2 years for D1.
 # ---------------------------------------------------------------------------
 
 LIVE_FILE_NAME = "xauusd_h1.csv"
@@ -153,9 +170,45 @@ LIVE_FEED_HOSTS = (
     "https://data-api.binance.vision",  # public data host — try first
     "https://api.binance.com",
 )
-LIVE_FEED_PATH = "/api/v3/klines?symbol=PAXGUSDT&interval=1h&limit=1000&startTime={start_ms}"
+LIVE_FEED_PATH = "/api/v3/klines?symbol=PAXGUSDT&interval={interval}&limit=1000&startTime={start_ms}"
 EST_BEHIND_UTC = timedelta(hours=5)
 FETCH_TIMEOUT_SECONDS = 30
+MAX_FETCH_PAGES = 12  # safety cap: 12,000 bars per timeframe per refresh
+
+# Bar length per Binance interval, in milliseconds — used to page
+# forward through the feed (Binance returns at most 1000 bars a call).
+INTERVAL_MS = {
+    "1m": 60_000,
+    "5m": 300_000,
+    "15m": 900_000,
+    "1h": 3_600_000,
+    "4h": 14_400_000,
+    "1d": 86_400_000,
+}
+
+# The timeframes the refresh maintains, in display order.
+TIMEFRAME_ORDER = ["M1", "M5", "M15", "H1", "H4", "D1"]
+
+# Per timeframe: its data file, the Binance interval to fetch, and how
+# much history to seed when the file is first created.
+TIMEFRAME_FEEDS = {
+    "M1": {"file": "xauusd_m1.csv", "interval": "1m",
+           "seed_window": timedelta(days=3)},
+    "M5": {"file": "xauusd_m5.csv", "interval": "5m",
+           "seed_window": timedelta(days=14)},
+    "M15": {"file": "xauusd_m15.csv", "interval": "15m",
+            "seed_window": timedelta(days=30)},
+    "H1": {"file": LIVE_FILE_NAME, "interval": "1h",
+           "seed_window": timedelta(days=120)},
+    "H4": {"file": "xauusd_h4.csv", "interval": "4h",
+           "seed_window": timedelta(days=120)},
+    "D1": {"file": "xauusd_d1.csv", "interval": "1d",
+           "seed_window": timedelta(days=730)},
+}
+
+# Timeframe label -> its data file (the page uses this to pick the
+# right file automatically when a timeframe is chosen).
+TIMEFRAME_FILE_MAP = {tf: spec["file"] for tf, spec in TIMEFRAME_FEEDS.items()}
 
 
 def _kline_bar(kline) -> dict:
@@ -213,7 +266,7 @@ def format_bar_row(bar: dict) -> str:
     )
 
 
-def _last_csv_row(csv_text: str):
+def _last_csv_row(csv_text: str, file_name: str = LIVE_FILE_NAME):
     """(timestamp, close) of the last data row in candle CSV text."""
     for line in reversed(csv_text.splitlines()):
         line = line.strip()
@@ -226,7 +279,7 @@ def _last_csv_row(csv_text: str):
         except (ValueError, IndexError):
             continue
         return stamp, close
-    raise ValueError(f"Could not read the last row of {LIVE_FILE_NAME}.")
+    raise ValueError(f"Could not read the last row of {file_name}.")
 
 
 def merge_live_bars(csv_text: str, klines, now_ms: int = None) -> dict:
@@ -256,17 +309,35 @@ def merge_live_bars(csv_text: str, klines, now_ms: int = None) -> dict:
     }
 
 
-def fetch_live_klines(after: datetime) -> list:
-    """Fetch hourly PAXGUSDT klines opening after `after` (EST naive).
+def seed_csv_text(klines, after: datetime, now_ms: int = None) -> dict:
+    """Build a brand-new candle CSV (header + rows) from raw klines.
 
-    Raises ValueError with a readable message if the feed cannot be
-    reached or answers something that is not a kline list.
+    Used when a timeframe's data file does not exist yet. Only
+    complete bars opening after `after` (EST naive) are included.
+    Same return shape as merge_live_bars; last_time/latest_close are
+    None when no bars came back.
     """
-    start_utc = (after + EST_BEHIND_UTC).replace(tzinfo=timezone.utc)
-    start_ms = int(start_utc.timestamp() * 1000)
+    bars = klines_to_new_bars(klines, after, now_ms=now_ms)
+    text = "time,open,high,low,close,volume\n" + "".join(
+        format_bar_row(bar) + "\n" for bar in bars
+    )
+    return {
+        "text": text,
+        "bars_added": len(bars),
+        "last_time": bars[-1]["time"] if bars else None,
+        "latest_close": bars[-1]["close"] if bars else None,
+    }
+
+
+def _fetch_klines_page(interval: str, start_ms: int) -> list:
+    """One page (up to 1000) of PAXGUSDT klines from `start_ms` (UTC).
+
+    Tries each feed host in turn. Raises ValueError with a readable
+    message if no host answers with a kline list.
+    """
     problems = []
     for host in LIVE_FEED_HOSTS:
-        url = host + LIVE_FEED_PATH.format(start_ms=start_ms)
+        url = host + LIVE_FEED_PATH.format(interval=interval, start_ms=start_ms)
         request = urllib.request.Request(url, headers={"User-Agent": "KT-2"})
         try:
             with urllib.request.urlopen(
@@ -285,38 +356,166 @@ def fetch_live_klines(after: datetime) -> list:
     )
 
 
-def refresh_live_data(params: dict) -> dict:
-    """Fetch the latest bars and append them to xauusd_h1.csv.
+def fetch_klines(interval: str, after: datetime) -> list:
+    """Fetch PAXGUSDT klines at `interval` opening after `after`.
 
-    The refresh always targets xauusd_h1.csv (the main data file),
-    whichever file is selected on the page. The previous contents are
-    kept in xauusd_h1.backup.csv before anything is overwritten.
+    `after` is a naive EST timestamp, matching the CSV files. Binance
+    returns at most 1000 bars per call, so this pages forward until
+    the feed answers with a short page (or the safety cap is hit).
     """
-    path = PROJECT_ROOT / LIVE_FILE_NAME
-    if not path.is_file():
-        raise ValueError(
-            f"Could not find {LIVE_FILE_NAME} in the KT-2 folder, so "
-            "there is nothing to refresh."
+    start_utc = (after + EST_BEHIND_UTC).replace(tzinfo=timezone.utc)
+    start_ms = int(start_utc.timestamp() * 1000)
+    step = INTERVAL_MS[interval]
+    collected = []
+    for _ in range(MAX_FETCH_PAGES):
+        page = _fetch_klines_page(interval, start_ms)
+        if not page:
+            break
+        collected.extend(page)
+        if len(page) < 1000:
+            break
+        try:
+            start_ms = int(page[-1][0]) + step
+        except (TypeError, ValueError, IndexError):
+            break
+    return collected
+
+
+def fetch_live_klines(after: datetime) -> list:
+    """Fetch hourly PAXGUSDT klines opening after `after` (EST naive)."""
+    return fetch_klines("1h", after)
+
+
+def _default_fetcher(interval: str, after: datetime) -> list:
+    """The real feed fetch, as a callable the refresh can be given."""
+    return fetch_klines(interval, after)
+
+
+def _fmt_stamp(value) -> str:
+    return value.strftime("%Y-%m-%d %H:%M:%S") if value is not None else None
+
+
+def refresh_timeframe_file(tf_key: str, root=None, fetcher=None,
+                           now_ms: int = None) -> dict:
+    """Bring one timeframe's data file up to date. Pure file IO + the
+    given fetcher (interval, after_est) -> raw klines; no network of
+    its own, so tests can pass a fake fetcher and a temp folder.
+
+    Existing file: only bars strictly after its last timestamp are
+    appended, and the previous contents are backed up first.
+    Missing file: it is created from fetched history (see
+    TIMEFRAME_FEEDS for how far back each timeframe seeds).
+    """
+    spec = TIMEFRAME_FEEDS[tf_key]
+    root = Path(root) if root is not None else PROJECT_ROOT
+    fetcher = fetcher or _default_fetcher
+    file_name = spec["file"]
+    path = root / file_name
+    result = {
+        "timeframe": tf_key,
+        "file": file_name,
+        "created": False,
+        "bars_added": 0,
+        "last_time": None,
+        "latest_close": None,
+        "error": None,
+    }
+
+    if path.is_file():
+        original = path.read_bytes()
+        try:
+            csv_text = original.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError(f"{file_name} could not be read as text.")
+        last_time, _ = _last_csv_row(csv_text, file_name)
+        klines = fetcher(spec["interval"], last_time)
+        merged = merge_live_bars(csv_text, klines, now_ms=now_ms)
+        if merged["bars_added"]:
+            backup_name = file_name[: -len(".csv")] + ".backup.csv"
+            (root / backup_name).write_bytes(original)
+            path.write_text(merged["text"], encoding="utf-8")
+        result.update(
+            bars_added=merged["bars_added"],
+            last_time=_fmt_stamp(merged["last_time"]),
+            latest_close=merged["latest_close"],
         )
-    original = path.read_bytes()
+        return result
+
+    # No file yet — seed it from fetched history.
+    if now_ms is None:
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    now_est = (
+        datetime.fromtimestamp(now_ms / 1000, tz=timezone.utc).replace(tzinfo=None)
+        - EST_BEHIND_UTC
+    )
+    seed_after = now_est - spec["seed_window"]
+    klines = fetcher(spec["interval"], seed_after)
+    seeded = seed_csv_text(klines, seed_after, now_ms=now_ms)
+    if not seeded["bars_added"]:
+        result["error"] = f"The feed returned no {tf_key} bars to create {file_name}."
+        return result
+    path.write_text(seeded["text"], encoding="utf-8")
+    result.update(
+        created=True,
+        bars_added=seeded["bars_added"],
+        last_time=_fmt_stamp(seeded["last_time"]),
+        latest_close=seeded["latest_close"],
+    )
+    return result
+
+
+def refresh_live_data(params: dict, root=None, fetcher=None,
+                      now_ms: int = None) -> dict:
+    """Refresh every timeframe's data file in one go.
+
+    Each timeframe is updated independently: one timeframe failing
+    (say, an unreadable file) is reported in its own entry and does
+    not stop the others. Only if every timeframe fails is the whole
+    refresh reported as an error. The top-level fields keep describing
+    the main H1 file, as before, and "timeframes" carries the
+    per-timeframe detail the page summarises.
+    """
+    root = Path(root) if root is not None else PROJECT_ROOT
+    results = []
+    for tf_key in TIMEFRAME_ORDER:
+        try:
+            results.append(
+                refresh_timeframe_file(
+                    tf_key, root=root, fetcher=fetcher, now_ms=now_ms
+                )
+            )
+        except ValueError as exc:
+            results.append(
+                {
+                    "timeframe": tf_key,
+                    "file": TIMEFRAME_FEEDS[tf_key]["file"],
+                    "created": False,
+                    "bars_added": 0,
+                    "last_time": None,
+                    "latest_close": None,
+                    "error": str(exc),
+                }
+            )
+    if all(r["error"] for r in results):
+        raise ValueError(results[0]["error"] or "The live refresh failed.")
+    h1 = next(r for r in results if r["timeframe"] == "H1")
     try:
-        csv_text = original.decode("utf-8")
-    except UnicodeDecodeError:
-        raise ValueError(f"{LIVE_FILE_NAME} could not be read as text.")
-    last_time, _ = _last_csv_row(csv_text)
-    klines = fetch_live_klines(last_time)
-    merged = merge_live_bars(csv_text, klines)
-    if merged["bars_added"]:
-        (PROJECT_ROOT / LIVE_BACKUP_NAME).write_bytes(original)
-        path.write_text(merged["text"], encoding="utf-8")
+        files = sorted(
+            p.name
+            for p in root.glob("*.csv")
+            if p.is_file() and not p.name.lower().endswith(".backup.csv")
+        )
+    except OSError:
+        files = []
     return {
         "ok": True,
         "file": LIVE_FILE_NAME,
-        "selected_file": str(params.get("source") or ""),
-        "bars_added": merged["bars_added"],
-        "last_time": merged["last_time"].strftime("%Y-%m-%d %H:%M:%S"),
-        "latest_close": merged["latest_close"],
-        "files": list_csv_files(),
+        "selected_file": str((params or {}).get("source") or ""),
+        "bars_added": sum(r["bars_added"] for r in results),
+        "last_time": h1["last_time"],
+        "latest_close": h1["latest_close"],
+        "timeframes": results,
+        "files": files,
     }
 
 
@@ -569,9 +768,11 @@ PAGE = r"""<!DOCTYPE html>
   <p class="sub">Gold (XAUUSD) market-structure analysis and backtesting. Research only — not financial advice.</p>
 
   <div class="card howto">
-    <p><strong>How to use:</strong> 1) Pick your data file (your real gold data is pre-selected when it's there).
+    <p><strong>How to use:</strong> 1) Pick your data file (your real gold data is pre-selected when it's there),
+    or pick a timeframe and KT-2 uses that timeframe's own file.
     2) Leave the settings as they are unless you want to experiment.
     3) Press <strong>Analyse</strong> to read the market structure, or <strong>Run Backtest</strong> to test the strategy on that data.
+    <strong>Refresh live data</strong> updates every timeframe's file at once.
     Everything runs on this computer only.</p>
   </div>
 
@@ -585,13 +786,15 @@ PAGE = r"""<!DOCTYPE html>
       <div class="row">
         <label for="timeframe">Timeframe</label>
         <select id="timeframe">
-          <option value="H1" selected>H1 — hourly</option>
+          <option value="M1">M1 — 1 minute</option>
+          <option value="M5">M5 — 5 minutes</option>
           <option value="M15">M15 — 15 minutes</option>
+          <option value="H1" selected>H1 — hourly</option>
           <option value="H4">H4 — 4 hours</option>
           <option value="D1">D1 — daily</option>
           <option value="">No change — use the file as it is</option>
         </select>
-        <div class="hint">H1 is the standard choice for this data.</div>
+        <div class="hint" id="timeframe-hint">Picking a timeframe uses its own data file (H1 uses xauusd_h1.csv).</div>
       </div>
     </div>
     <div class="row">
@@ -605,7 +808,7 @@ PAGE = r"""<!DOCTYPE html>
     <div class="row">
       <label>Live data</label>
       <button id="btn-refresh" type="button">Refresh live data</button>
-      <div class="hint">Pulls the latest hourly bars from a public gold-token feed (tracks spot gold within ~0.5%). For analysis — not your broker's price.</div>
+      <div class="hint">Pulls the latest bars for every timeframe — 1 minute up to daily — from a public gold-token feed (tracks spot gold within ~0.5%). For analysis — not your broker's price.</div>
       <div id="refresh-status"></div>
     </div>
     <div class="grid3">
@@ -690,9 +893,16 @@ function setStatus(kind, msg){
   if(!kind) el.style.display = "none"; else el.style.display = "block";
 }
 
+// Timeframe -> its own data file, as reported by the server. Picking
+// a timeframe uses that file as it is (no conversion needed).
+let TF_FILES = {M1:"xauusd_m1.csv", M5:"xauusd_m5.csv", M15:"xauusd_m15.csv",
+                H1:"xauusd_h1.csv", H4:"xauusd_h4.csv", D1:"xauusd_d1.csv"};
+let autoTfFile = "xauusd_h1.csv";  // matches the defaults: H1 + its file
+
 async function loadFiles(selected){
   const res = await fetch("/api/files");
   const data = await res.json();
+  if(data.timeframe_files) TF_FILES = data.timeframe_files;
   const sel = $("source");
   sel.innerHTML = "";
   const sampleOpt = document.createElement("option");
@@ -704,21 +914,65 @@ async function loadFiles(selected){
     o.value = name; o.textContent = name;
     sel.appendChild(o);
   });
-  if(selected && [...sel.options].some(o => o.value === selected)) sel.value = selected;
-  else if(data.files && data.files.includes("xauusd_h1.csv")) sel.value = "xauusd_h1.csv";
+  if(selected && [...sel.options].some(o => o.value === selected)){
+    sel.value = selected;
+    autoTfFile = (TF_FILES[$("timeframe").value] === selected) ? selected : null;
+    updateTfHint();
+  }else{
+    if(data.files && data.files.includes("xauusd_h1.csv")) sel.value = "xauusd_h1.csv";
+    applyTimeframeFile();
+  }
   updateSourceHint();
+}
+function fileOptions(){
+  return [...$("source").options].map(o => o.value);
+}
+// If the chosen timeframe has its own data file, select it — the file
+// is then used exactly as it is.
+function applyTimeframeFile(){
+  const file = TF_FILES[$("timeframe").value];
+  autoTfFile = null;
+  if(file && fileOptions().includes(file)){
+    $("source").value = file;
+    autoTfFile = file;
+  }
+  updateTfHint();
+}
+function updateTfHint(){
+  const tf = $("timeframe").value;
+  const el = $("timeframe-hint");
+  if(!el) return;
+  if(!tf){ el.textContent = "The data file above is used exactly as it is."; return; }
+  const file = TF_FILES[tf];
+  if(file && fileOptions().includes(file)){
+    el.textContent = tf + " uses its own data file: " + file + ".";
+  }else if(file){
+    el.textContent = "No " + file + " yet — press Refresh live data to create it, or pick a file above and KT-2 will convert it to " + tf + ".";
+  }else{
+    el.textContent = "";
+  }
 }
 function updateSourceHint(){
   $("source-hint").textContent = $("source").value === "sample"
     ? "Practice data generated by KT-2 — good for trying things out."
     : "A real candle file from the KT-2 folder.";
 }
-$("source").addEventListener("change", updateSourceHint);
+$("source").addEventListener("change", () => {
+  if($("source").value !== autoTfFile) autoTfFile = null;
+  updateSourceHint();
+});
+$("timeframe").addEventListener("change", () => {
+  applyTimeframeFile();
+  updateSourceHint();
+});
 
 function params(){
+  // When the data file is the chosen timeframe's own file, it is
+  // already in that timeframe — use it as it is.
+  const usingTfFile = autoTfFile && $("source").value === autoTfFile;
   return {
     source: $("source").value,
-    timeframe: $("timeframe").value,
+    timeframe: usingTfFile ? "" : $("timeframe").value,
     account: parseFloat($("account").value),
     risk: parseFloat($("risk").value),
     min_score: parseInt($("minscore").value, 10),
@@ -869,6 +1123,24 @@ function setRefreshStatus(kind, msg){
   el.textContent = msg || "";
   el.style.display = kind ? "block" : "none";
 }
+function refreshSummary(d){
+  const parts = [];
+  let changed = false;
+  (d.timeframes || []).forEach(r => {
+    if(r.error){ parts.push(r.timeframe + " couldn't update"); return; }
+    if(r.created){
+      changed = true;
+      parts.push(r.timeframe + " file created with " + r.bars_added.toLocaleString() + " bars");
+    }else if(r.bars_added > 0){
+      changed = true;
+      parts.push(r.timeframe + " +" + r.bars_added.toLocaleString() + " new bar" + (r.bars_added === 1 ? "" : "s"));
+    }else{
+      parts.push(r.timeframe + " up to date");
+    }
+  });
+  if(!parts.length) return "Updated.";
+  return (changed ? "Updated just now — " : "Already up to date — ") + parts.join(" · ") + ".";
+}
 $("btn-refresh").addEventListener("click", async () => {
   const btn = $("btn-refresh");
   const oldText = btn.textContent;
@@ -877,20 +1149,8 @@ $("btn-refresh").addEventListener("click", async () => {
   setRefreshStatus("", "");
   try{
     const d = await post("/api/refresh", {source: $("source").value});
-    await loadFiles(d.file);
-    const when = fmtBarTime(d.last_time);
-    const price = (d.latest_close !== null && d.latest_close !== undefined) ? fmt$(d.latest_close) : "";
-    let msg;
-    if(d.bars_added > 0){
-      msg = "Updated just now — " + d.bars_added + " new hourly bar" + (d.bars_added === 1 ? "" : "s")
-          + " added to " + d.file + ". Latest: " + when + (price ? ", " + price : "") + ".";
-    }else{
-      msg = "Already up to date — no new bars to add. Latest: " + when + (price ? ", " + price : "") + ".";
-    }
-    if(d.selected_file && d.selected_file !== "sample" && d.selected_file !== d.file){
-      msg += " " + d.file + " was updated and is now selected.";
-    }
-    setRefreshStatus("ok", msg);
+    await loadFiles();
+    setRefreshStatus("ok", refreshSummary(d));
   }catch(err){
     setRefreshStatus("error", err.message);
   }finally{
@@ -1000,7 +1260,10 @@ class KT2Handler(BaseHTTPRequestHandler):
         if self.path in ("/", "/index.html"):
             self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
         elif self.path == "/api/files":
-            self._send_json(200, {"files": list_csv_files()})
+            self._send_json(
+                200,
+                {"files": list_csv_files(), "timeframe_files": TIMEFRAME_FILE_MAP},
+            )
         else:
             self._send_json(404, {"error": "Not found."})
 
