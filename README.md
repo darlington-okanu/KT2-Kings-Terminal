@@ -71,9 +71,17 @@ bonus** and **Support/resistance zone bonus** — switch the two
 optional extra scoring factors on (both start unticked, so the
 original scoring is the default; see "The two extra scoring factors"
 below). The page also has a **Refresh live data**
-button: it pulls the latest hourly bars from a public gold-token
-(PAXG) feed and appends them to `xauusd_h1.csv`, keeping the previous
-contents in `xauusd_h1.backup.csv` first. PAXG tracks spot gold
+button: one press updates **every timeframe's data file at once** —
+`xauusd_m1.csv`, `xauusd_m5.csv`, `xauusd_m15.csv`, `xauusd_h1.csv`,
+`xauusd_h4.csv` and `xauusd_d1.csv` — pulling the latest bars from a
+public gold-token (PAXG) feed and appending only the bars that are
+new (existing rows are never rewritten, and each file's previous
+contents are kept in a matching `.backup.csv` first). A file that
+does not exist yet is created from fetched history: roughly the last
+3 days for M1, 14 days for M5, 30 days for M15, 120 days for H1/H4
+and 2 years for D1. The page reports how many bars each timeframe
+gained. Picking a timeframe on the page automatically uses that
+timeframe's own file. PAXG tracks spot gold
 within ~0.5%, so the refreshed data is for analysis only — it is not
 your broker's price. If there is no `.venv` yet and `uv` is
 installed, the launcher sets the environment up for you on first run.
@@ -100,6 +108,16 @@ With your own candles:
 python -m kt2 analyse  --data xauusd_h1.csv --timeframe H4
 python -m kt2 backtest --data xauusd_h1.csv
 python -m kt2 backtest --data xauusd_h1.csv --account 10000 --risk 1 --min-score 50
+```
+
+Once the web page's **Refresh live data** button has created the
+per-timeframe files, the CLI can run on them directly — each file is
+already in its own timeframe, so no `--timeframe` is needed:
+
+```bash
+python -m kt2 analyse  --data xauusd_m15.csv
+python -m kt2 backtest --data xauusd_m5.csv
+python -m kt2 backtest --data xauusd_d1.csv
 ```
 
 Run the tests:
